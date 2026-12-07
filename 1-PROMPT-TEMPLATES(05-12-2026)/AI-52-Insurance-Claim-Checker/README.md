@@ -155,3 +155,7 @@ This makes prompt management and improvement easier.
 - Total claims overview
 - Complete and incomplete claim statistics
 - Claims
+
+## 10. Live Application
+Insurance Claim Completeness Checker is deployed and accessiable online
+https://myaiportfolio44111118-j4fnuso3tnfehmeqgvc5ac.streamlit.app/ 
