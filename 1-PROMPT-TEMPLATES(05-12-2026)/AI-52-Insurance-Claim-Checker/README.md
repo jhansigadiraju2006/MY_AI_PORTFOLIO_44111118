@@ -1,5 +1,9 @@
 # Insurance Claim Completeness Checker (AI-52)
 
+## LINK
+Insurance Claim Completeness Checker is deployed and accessiable online
+https://myaiportfolio44111118-j4fnuso3tnfehmeqgvc5ac.streamlit.app/ 
+
 ## 1. Project Overview
 
 The **Insurance Claim Completeness Checker** is an AI-powered web application developed using Python and Streamlit to automate the verification of insurance claim documents.
@@ -156,6 +160,4 @@ This makes prompt management and improvement easier.
 - Complete and incomplete claim statistics
 - Claims
 
-## 10. Live Application
-Insurance Claim Completeness Checker is deployed and accessiable online
-https://myaiportfolio44111118-j4fnuso3tnfehmeqgvc5ac.streamlit.app/ 
+
