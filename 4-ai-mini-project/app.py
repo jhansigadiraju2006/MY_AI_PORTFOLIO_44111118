@@ -1,263 +1,299 @@
-"""AI-52 Insurance Claim Completeness Checker  (Streamlit + Groq API + Pandas)
+"""Insurance Claim Completeness Checker - Streamlit UI.
 
-CRITICAL RULE: this app never approves or rejects a claim. It only reports completeness
-(from a rules table in code) and flags items for a human to review.
+Completeness is decided by rules in checker.py. The Groq LLM only summarises,
+drafts polite requests and phrases review questions. The app never approves
+or rejects a claim.
 """
+import hashlib
 import io
 import os
 from pathlib import Path
 
-import pandas as pd
-import streamlit as st
+from dotenv import load_dotenv
 
-import claim_logic as cl
+load_dotenv()
 
-try:  # optional: load .env for local runs
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
+import pandas as pd  # noqa: E402
+import streamlit as st  # noqa: E402
 
-MODEL_NAME = "openai/gpt-oss-20b"
-BASE_DIR = Path(__file__).parent
-SAMPLE_CSV = BASE_DIR / "data" / "claims.csv"
-PROMPT_DIR = BASE_DIR / "prompts"
-MAX_BATCH = 10
+import checker  # noqa: E402
+import llm  # noqa: E402
 
-st.set_page_config(page_title="Insurance Claim Completeness Checker", page_icon="📋", layout="wide")
+SAMPLE_PATH = Path(__file__).parent / "data" / "claims.csv"
+STATUS_COLOURS = {
+    "Complete": "background-color:#d1fae5;color:#065f46",
+    "Incomplete": "background-color:#fef3c7;color:#92400e",
+    "Needs Attention": "background-color:#fee2e2;color:#991b1b",
+}
+
+st.set_page_config(page_title="Claim Completeness Checker", page_icon="📋", layout="wide")
 
 
-# ----------------------------------------------------------------------------- helpers
-def get_api_key() -> str | None:
-    """GROQ_API_KEY from st.secrets or environment/.env - never hardcoded."""
+def get_api_key():
+    """GROQ_API_KEY from Streamlit secrets, else from .env / environment. Never hardcoded."""
     try:
         key = st.secrets.get("GROQ_API_KEY")
-    except Exception:  # no secrets file present
+    except Exception:  # no secrets file configured
         key = None
     return key or os.getenv("GROQ_API_KEY")
 
 
-def load_prompt(name: str) -> str:
-    text = (PROMPT_DIR / name).read_text(encoding="utf-8")
-    # drop the markdown title line so only the instructions are sent
-    return "\n".join(ln for ln in text.splitlines() if not ln.startswith("# ")).strip()
+@st.cache_resource
+def get_client(api_key: str):
+    return llm.make_client(api_key)
 
 
-def call_groq(row: pd.Series, api_key: str) -> dict:
-    """One Groq call for one claim. Sends only the redacted fields the prompt needs."""
-    import json
-    from groq import Groq
-
-    payload = cl.build_ai_payload(row)
-    user_prompt = load_prompt("user_prompt.md").replace("{claim_json}", json.dumps(payload, indent=2))
-    client = Groq(api_key=api_key)
-    resp = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[
-            {"role": "system", "content": load_prompt("system_prompt.md")},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.2,
-        max_completion_tokens=2000,
-        response_format={"type": "json_object"},
-    )
-    content = resp.choices[0].message.content
-    if not content or not content.strip():
-        raise cl.AIOutputError("The AI returned an empty answer.")
-    data = cl.parse_ai_json(content)
-    return cl.validate_ai_output(data, list(row["missing_documents"]))
+def style_status(col):
+    return [STATUS_COLOURS.get(v, "") for v in col]
 
 
-def run_ai_for_claim(row: pd.Series, api_key: str | None) -> dict:
-    """Returns a result dict; never raises. Falls back to the rule-based template on any problem."""
-    missing = list(row["missing_documents"])
-    result = {"source": "AI", "summary": "", "inconsistency_questions": [], "request_message": "", "notice": ""}
-    if not api_key:
-        result.update(source="Template (no API key)", request_message=cl.template_message(missing),
-                      notice="No GROQ_API_KEY found, so a rule-based template message was used and no AI summary was made.")
-        return result
-    try:
-        out = call_groq(row, api_key)
-        result.update(out)
-    except cl.AIOutputError as exc:
-        result.update(source="Template (AI output rejected)", request_message=cl.template_message(missing),
-                      notice=f"AI output was rejected by the safety checks: {exc} A rule-based template was used instead.")
-    except ImportError:
-        result.update(source="Template (groq not installed)", request_message=cl.template_message(missing),
-                      notice="The 'groq' package is not installed. Run: pip install groq")
-    except Exception as exc:  # noqa: BLE001 - API/network/auth/rate-limit errors
-        name = type(exc).__name__
-        hint = "Check that your GROQ_API_KEY is valid." if "Auth" in name else \
-               "Rate limit reached - wait a minute and retry." if "RateLimit" in name else \
-               "Please check your internet connection and try again."
-        result.update(source="Template (AI call failed)", request_message=cl.template_message(missing),
-                      notice=f"The AI service returned an error ({name}). {hint} A rule-based template was used instead.")
-    return result
+def store_draft(idx, draft: dict, claim_id: str) -> None:
+    """Save a draft; each new draft gets a new version so its text box starts with the fresh text."""
+    prev = ai["requests"].get(idx, {}).get("v", 0)
+    ai["requests"][idx] = {
+        **draft, "v": prev + 1,
+        "text": f"Subject: {draft['subject']} - Claim {claim_id}\n\n{draft['body']}",
+    }
 
 
-def subject_line(claim_id: str) -> str:
-    return f"Subject: Request for additional documents - Claim {claim_id}"
+def csv_bytes(df: pd.DataFrame) -> bytes:
+    return df.to_csv(index=False).encode("utf-8")
 
 
-# ----------------------------------------------------------------------------- header
+# ------------------------------------------------------------------ header
 st.title("📋 Insurance Claim Completeness Checker")
-st.caption("Generative AI · Mini-Project AI-52 · Streamlit + Groq API + Pandas")
-st.info(
-    "**Human-in-the-loop:** this tool never approves or rejects a claim. It only reports which documents "
-    "are missing (from a fixed rules table) and flags items for a human claims officer to review."
+st.caption(
+    "Reports which required documents are missing and flags items for a human reviewer. "
+    "**This tool never approves or rejects a claim.** Use synthetic or anonymised data only."
 )
 
-# ----------------------------------------------------------------------------- sidebar
+api_key = get_api_key()
+client = get_client(api_key) if api_key else None
+
+# ----------------------------------------------------------------- sidebar
 with st.sidebar:
     st.header("1. Load claims")
-    use_sample = st.checkbox("Use sample file (data/claims.csv)", value=False)
-    uploaded = st.file_uploader("Upload claims file (.csv or .json)", type=["csv", "json"])
-    st.divider()
-    st.header("Settings")
-    st.write(f"**Model:** `{MODEL_NAME}`")
-    api_key = get_api_key()
-    st.write("**GROQ_API_KEY:** " + ("✅ found" if api_key else "❌ not found (template messages only)"))
-    with st.expander("Required documents (rules table)"):
-        for ptype, docs in cl.RULES_TABLE.items():
-            st.markdown(f"**{ptype}:** " + ", ".join(docs))
+    uploaded = st.file_uploader("Upload claims CSV", type=["csv"])
+    use_sample = st.checkbox("Use bundled sample data (data/claims.csv)", disabled=uploaded is not None)
+    st.header("AI status")
+    if client:
+        st.success(f"Groq key found · model `{llm.get_model()}`")
+    else:
+        st.warning("No GROQ_API_KEY found. Rule-based checks work; AI buttons are disabled "
+                   "(a standard template can still be used).")
+    with st.expander("Required-documents rules table"):
+        st.dataframe(checker.rules_for_display(), hide_index=True)
+        st.caption("Missing documents are derived from this table only, never from AI judgement.")
 
-# ----------------------------------------------------------------------------- load + validate
-raw_df = None
+raw_bytes = None
+if uploaded is not None:
+    raw_bytes = uploaded.getvalue()
+elif use_sample:
+    raw_bytes = SAMPLE_PATH.read_bytes()
+
+if raw_bytes is None:
+    st.info("Upload a claims CSV in the sidebar (or tick the sample-data box) to begin.\n\n"
+            "Required columns: `" + "`, `".join(checker.REQUIRED_COLUMNS) + "`")
+    st.stop()
+
 try:
-    if uploaded is not None:
-        raw_df = cl.load_claims(io.BytesIO(uploaded.getvalue()), uploaded.name)
-    elif use_sample:
-        raw_df = cl.load_claims(str(SAMPLE_CSV))
-except cl.DataError as exc:
-    st.error(f"❌ {exc}")
+    claims = checker.load_claims(io.BytesIO(raw_bytes))
+except checker.ClaimsFileError as e:
+    st.error(str(e))
     st.stop()
 
-if raw_df is None:
-    st.warning("Upload a claims file in the sidebar, or tick **Use sample file**, to begin.")
-    st.stop()
+# reset cached AI output whenever a different file is loaded
+sig = hashlib.md5(raw_bytes).hexdigest()
+if st.session_state.get("data_sig") != sig:
+    st.session_state["data_sig"] = sig
+    st.session_state["ai"] = {"analysis": {}, "requests": {}}
+ai = st.session_state["ai"]
 
-st.subheader("Data preview")
-st.dataframe(raw_df, height=250)
-st.caption(f"{len(raw_df)} rows loaded. Required columns found: {', '.join(cl.REQUIRED_COLUMNS)}")
+results = checker.evaluate_claims(claims)
+metrics = checker.summary_metrics(results)
 
-# ----------------------------------------------------------------------------- evaluate (pandas / rules only)
-results = cl.evaluate_claims(raw_df)
-counts = cl.summary_counts(results)
+# ----------------------------------------------------------------- preview
+st.subheader("2. Uploaded data")
+with st.expander(f"Preview of the uploaded file ({len(claims)} rows)", expanded=False):
+    st.dataframe(claims, hide_index=True)
 
-st.subheader("Completeness summary (rule-based)")
-c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Total claims", counts["total"])
-c2.metric("Complete", counts["complete"])
-c3.metric("Incomplete", counts["incomplete"])
-c4.metric("Needs attention", counts["attention"])
-c5.metric("With date review flags", counts["with_review_flags"])
-st.dataframe(pd.crosstab(results["policy_type"], results["status"], margins=True, margins_name="Total"))
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+c1.metric("Total claims", metrics["total"])
+c2.metric("Complete", metrics["complete"])
+c3.metric("Incomplete", metrics["incomplete"])
+c4.metric("Needs attention", metrics["needs_attention"])
+c5.metric("Total claimed (INR)", f"{metrics['total_amount']:,.0f}")
+c6.metric("Average claim (INR)", f"{metrics['average_amount']:,.0f}")
+st.caption("Complete = every required document present · Incomplete = one or more required documents missing · "
+           "Needs attention = a date, amount, policy-type or data issue a human should look at first.")
 
-# ----------------------------------------------------------------------------- filters + table
-st.subheader("Claims table")
-f1, f2, f3 = st.columns([2, 2, 2])
-status_pick = f1.multiselect("Status", [cl.STATUS_COMPLETE, cl.STATUS_INCOMPLETE, cl.STATUS_ATTENTION],
-                             default=[cl.STATUS_COMPLETE, cl.STATUS_INCOMPLETE, cl.STATUS_ATTENTION])
-ptypes = sorted(results["policy_type"].dropna().astype(str).unique())
-type_pick = f2.multiselect("Policy type", ptypes, default=ptypes)
-search = f3.text_input("Search claim ID")
+tab_table, tab_detail, tab_bulk = st.tabs(["Claims table", "Claim detail & AI", "Bulk request drafts"])
 
-view = results[results["status"].isin(status_pick) & results["policy_type"].astype(str).isin(type_pick)]
-if search.strip():
-    view = view[view["claim_id"].str.contains(search.strip(), case=False, na=False)]
+# ------------------------------------------------------------- claims table
+with tab_table:
+    f1, f2, f3 = st.columns([2, 2, 2])
+    status_sel = f1.multiselect("Status", ["Complete", "Incomplete", "Needs Attention"],
+                                default=["Complete", "Incomplete", "Needs Attention"])
+    ptypes = sorted(results["policy_type"].unique())
+    type_sel = f2.multiselect("Policy type", ptypes, default=ptypes)
+    id_search = f3.text_input("Search claim ID")
 
-if view.empty:
-    st.warning("No claims match the current filters.")
-else:
-    table = cl.display_table(view)
-    st.dataframe(table, height=380)
-    st.download_button("⬇️ Download claims table (CSV)", table.to_csv(index=False).encode("utf-8"),
-                       file_name="claim_completeness_report.csv", mime="text/csv")
+    view = results[results["status"].isin(status_sel) & results["policy_type"].isin(type_sel)]
+    if id_search.strip():
+        view = view[view["claim_id"].str.contains(id_search.strip(), case=False, regex=False)]
 
-# ----------------------------------------------------------------------------- AI assistance
-st.subheader("AI assistance: summary, document request and review questions")
-st.caption("Only the redacted description, dates, missing-document list and date observations are sent to the AI. "
-           "Names, policy numbers, phone numbers, vehicle numbers, claim IDs and amounts are never sent.")
+    show_cols = ["claim_id", "policy_type", "claim_amount", "incident_date", "filed_date",
+                 "status", "missing_documents", "flags"]
+    if view.empty:
+        st.info("No claims match the current filters.")
+    else:
+        st.dataframe(
+            view[show_cols].style.apply(style_status, subset=["status"]),
+            hide_index=True,
+            column_config={"claim_amount": st.column_config.NumberColumn("Claim amount (INR)", format="%.0f")},
+        )
+        st.caption(f"Showing {len(view)} of {len(results)} claims.")
+        st.download_button("⬇️ Download results table (CSV)",
+                           csv_bytes(view.drop(columns=["missing_list"])),
+                           file_name="claim_completeness_results.csv", mime="text/csv")
 
-if "ai_results" not in st.session_state:
-    st.session_state["ai_results"] = {}
+    freq = checker.missing_document_frequency(results)
+    if not freq.empty:
+        st.markdown("**Most frequently missing documents** (counted with pandas)")
+        st.bar_chart(freq)
 
-needs_help = view[view["status"] != cl.STATUS_COMPLETE] if not view.empty else view
-options = list(view["claim_id"].astype(str) + " | " + view["status"]) if not view.empty else []
+# ------------------------------------------------------------ claim detail
+with tab_detail:
+    if results.empty:
+        st.info("No claims to show.")
+    else:
+        order = results.index.tolist()
+        idx = st.selectbox(
+            "Select a claim", order,
+            format_func=lambda i: f"{results.at[i, 'claim_id']}  ·  {results.at[i, 'policy_type']}  ·  {results.at[i, 'status']}",
+        )
+        row = results.loc[idx]
 
-if not options:
-    st.info("No claims to show in this section.")
-else:
-    pick = st.selectbox("Choose a claim", options)
-    idx = view.index[options.index(pick)]
-    row = results.loc[idx]
-    key = f"{idx}:{row['claim_id']}"
+        left, right = st.columns(2)
+        with left:
+            st.markdown(f"**Status:** {row['status']}")
+            st.markdown(f"**Policy type:** {row['policy_type']}  \n**Claim amount:** INR {row['claim_amount']:,.0f}"
+                        if pd.notna(row["claim_amount"]) else f"**Policy type:** {row['policy_type']}")
+            st.markdown(f"**Incident date:** {row['incident_date']}  \n**Filed date:** {row['filed_date']}")
+            st.markdown("**Missing documents (from rules table):**")
+            if row["missing_list"]:
+                for d in row["missing_list"]:
+                    st.markdown(f"- {d}")
+            else:
+                st.markdown("_None_")
+            if row["flags"]:
+                st.warning("**Flagged for human review:** " + row["flags"])
+            if row["unrecognised_documents"]:
+                st.info("Document name(s) not recognised by the rules (please check spelling): "
+                        + row["unrecognised_documents"])
+        with right:
+            st.markdown("**Claimant description (as uploaded):**")
+            st.write(row["description"] or "_empty_")
 
-    left, right = st.columns(2)
-    with left:
-        st.markdown(f"**Status:** {row['status']}")
-        st.markdown("**Missing documents (from rules table):** " + (", ".join(row["missing_documents"]) or "none"))
-        if row["attention_reasons"]:
-            for reason in row["attention_reasons"]:
-                st.warning(reason)
-        if row["review_flags"]:
-            st.markdown("**Date observations for human review:**")
-            for fl in row["review_flags"]:
-                st.write("• " + fl)
-    with right:
-        st.markdown("**Claimant description (as filed):**")
-        st.write(row["description"] if isinstance(row["description"], str) else "_(no description)_")
+        st.divider()
+        st.markdown("#### AI assistance")
+        st.caption("Names, policy numbers, phone numbers and similar identifiers are removed from the description "
+                   "before it is sent to the model. AI output is a draft for staff to review.")
 
-    b1, b2 = st.columns(2)
-    if b1.button("✨ Generate for this claim"):
-        with st.spinner("Asking the AI..."):
-            st.session_state["ai_results"][key] = run_ai_for_claim(row, api_key)
-    batch_ids = list(needs_help.index[:MAX_BATCH]) if not needs_help.empty else []
-    if b2.button(f"✨ Generate for first {len(batch_ids)} non-complete claims in view", disabled=not batch_ids):
-        prog = st.progress(0.0)
-        for n, i in enumerate(batch_ids, 1):
-            r = results.loc[i]
-            st.session_state["ai_results"][f"{i}:{r['claim_id']}"] = run_ai_for_claim(r, api_key)
-            prog.progress(n / len(batch_ids))
-        st.success(f"Done: {len(batch_ids)} claims processed (limit {MAX_BATCH} per run).")
+        # ---- summary + date consistency questions
+        b1, b2 = st.columns(2)
+        if b1.button("📝 Summarise & check consistency (AI)", disabled=client is None, key=f"an_{idx}"):
+            if not str(row["description"]).strip():
+                st.info("This claim has no description to summarise.")
+            else:
+                with st.spinner("Asking the model..."):
+                    try:
+                        gap = None if pd.isna(row["days_to_file"]) else int(row["days_to_file"])
+                        summary = llm.summarise(client, row["policy_type"], row["description"])
+                        questions = llm.check_inconsistencies(
+                            client, row["policy_type"], row["incident_date"], row["filed_date"],
+                            gap, row["description"])
+                        ai["analysis"][idx] = {"summary": summary, "questions": questions}
+                    except llm.LLMError as e:
+                        st.error(str(e))
 
-    res = st.session_state["ai_results"].get(key)
-    if res:
-        st.markdown(f"**Source:** {res['source']}")
-        if res["notice"]:
-            st.warning(res["notice"])
-        if res["summary"]:
-            st.markdown("**Summary (2 lines):**")
-            st.write(res["summary"])
-        qs = res["inconsistency_questions"]
-        if qs:
-            st.markdown("**Points for a human to double-check (questions, not conclusions):**")
-            for q in qs:
-                st.write("• " + q)
-        if res["request_message"]:
-            full = subject_line(row["claim_id"]) + "\n\n" + res["request_message"]
-            st.markdown("**Request message preview:**")
-            st.text_area("Draft (edit before sending)", full, height=280, key=f"msg_{key}")
-            st.download_button("⬇️ Download this message (.txt)", full.encode("utf-8"),
-                               file_name=f"request_{row['claim_id']}.txt", mime="text/plain", key=f"dl_{key}")
-        elif row["missing_documents"] == [] and row["status"] != cl.STATUS_ATTENTION:
-            st.success("No missing documents according to the rules table, so no request message is needed.")
+        res = ai["analysis"].get(idx)
+        if res:
+            st.markdown("**Two-line summary (AI)**")
+            st.write("  \n".join(res["summary"]))
+            st.markdown("**Questions for the human reviewer (AI, based on description vs dates)**")
+            if res["questions"]:
+                for q in res["questions"]:
+                    st.markdown(f"- {q}")
+                st.caption("These are prompts for review, not findings.")
+            else:
+                st.success("No description/date questions were raised.")
 
-    # export every drafted message
-    drafted = []
-    for k, v in st.session_state["ai_results"].items():
-        if v["request_message"]:
-            cid = k.split(":", 1)[1]
-            drafted.append({"claim_id": cid, "source": v["source"], "message": subject_line(cid) + "\n\n" + v["request_message"]})
-    if drafted:
-        st.download_button(f"⬇️ Export all {len(drafted)} drafted messages (CSV)",
-                           pd.DataFrame(drafted).to_csv(index=False).encode("utf-8"),
-                           file_name="request_messages.csv", mime="text/csv")
+        # ---- request message
+        st.markdown("**Request message for missing documents**")
+        if not row["missing_list"]:
+            st.info("All required documents are present, so no request message is needed.")
+        else:
+            m1, m2 = st.columns(2)
+            make_ai = m1.button("✉️ Draft request (AI)", disabled=client is None, key=f"rq_{idx}")
+            make_tpl = m2.button("✉️ Use standard template", key=f"tp_{idx}")
+            if make_ai or make_tpl:
+                try:
+                    if make_ai:
+                        with st.spinner("Drafting..."):
+                            draft = llm.draft_request(client, row["policy_type"], row["missing_list"])
+                    else:
+                        draft = llm.fallback_request(row["policy_type"], row["missing_list"])
+                    store_draft(idx, draft, row["claim_id"])
+                except llm.LLMError as e:
+                    st.error(str(e))
+            draft = ai["requests"].get(idx)
+            if draft:
+                label = "AI draft" if draft["source"] == "AI" else "Standard template"
+                st.caption(f"Source: {label}. Please review and edit before sending.")
+                if draft["note"]:
+                    st.warning(draft["note"])
+                text = st.text_area("Message preview (editable)", value=draft["text"],
+                                    key=f"msg_{idx}_{draft['v']}", height=260)
+                st.download_button("⬇️ Export message (.txt)", text.encode("utf-8"),
+                                   file_name=f"request_{row['claim_id']}.txt", mime="text/plain",
+                                   key=f"dl_{idx}")
 
-# ----------------------------------------------------------------------------- footer
-st.divider()
-st.caption(
-    "⚠️ **Responsible AI note:** Completeness is decided only by the rules table in code, not by AI. "
-    "AI text is a draft for a human to review and edit. Inconsistencies are shown as questions, never accusations. "
-    "This app does not approve, reject or value any claim. Use only synthetic or anonymised data."
-)
+# --------------------------------------------------------------- bulk drafts
+with tab_bulk:
+    need = results[results["missing_count"] > 0]
+    st.write(f"**{len(need)}** claim(s) have missing documents.")
+    if need.empty:
+        st.info("Nothing to request: no claim has missing documents.")
+    else:
+        n = st.slider("How many request drafts to generate now", 1, min(len(need), 50), min(len(need), 10))
+        use_ai = st.radio("Draft with", ["Standard template (no API)", "AI (Groq)"],
+                          horizontal=True, index=1 if client else 0) == "AI (Groq)"
+        if use_ai and client is None:
+            st.warning("No API key available; choose the template option.")
+        elif st.button("Generate request drafts"):
+            bar = st.progress(0.0)
+            for k, (i, r) in enumerate(need.head(n).iterrows(), start=1):
+                try:
+                    d = (llm.draft_request(client, r["policy_type"], r["missing_list"])
+                         if use_ai else llm.fallback_request(r["policy_type"], r["missing_list"]))
+                    store_draft(i, d, r["claim_id"])
+                except llm.LLMError as e:
+                    st.error(f"Stopped at claim {r['claim_id']}: {e} Drafts made so far are kept below.")
+                    break
+                bar.progress(k / n)
+            bar.empty()
+
+        done = [(i, ai["requests"][i]) for i in need.index if i in ai["requests"]]
+        if done:
+            table = pd.DataFrame([{
+                "claim_id": results.at[i, "claim_id"],
+                "policy_type": results.at[i, "policy_type"],
+                "missing_documents": results.at[i, "missing_documents"],
+                "subject": f"{d['subject']} - Claim {results.at[i, 'claim_id']}",
+                "message": d["body"],
+                "source": d["source"],
+            } for i, d in done])
+            st.dataframe(table, hide_index=True)
+            st.download_button("⬇️ Export all drafts (CSV)", csv_bytes(table),
+                               file_name="request_drafts.csv", mime="text/csv")

@@ -1,55 +1,35 @@
-# Test Log - AI-52 Insurance Claim Completeness Checker
+# Test log
 
-Run the automated tests yourself with `python tests/test_logic.py`.
-Dataset used: `data/claims.json` / `data/claims.csv` (91 synthetic rows).
+Run: 2026-12-15 15:53 · command: `python tests/run_tests.py` · 25 tests · **25 passed, 0 failed**
 
-## Part A - Automated tests (rule engine, redaction, AI safety guards)
-These need no API key. Results below are the real output of `python tests/test_logic.py`
-(25 tests, includes the two required edge cases T01 "every document present" and T02 "filed before incident date").
+These offline tests need no API key. The AI layer is tested with a fake Groq client, so they cover the guard-rails around AI output rather than model quality (see `tests/run_live_llm_tests.py` and `test-log-live.md` for live-model checks).
 
-| Test # | What is tested | Result | Evidence |
-|---|---|---|---|
-| T01 | claim with every document present -> Complete (edge case from the brief) | PASS | status=Complete |
-| T02 | claim filed before the incident date -> Needs Attention (edge case from the brief) | PASS | status=Needs Attention |
-| T03 | Motor claim missing documents -> exact list from rules table | PASS | missing=['Policy Copy', 'Driving License'] |
-| T04 | Health claim missing documents | PASS | missing=['Policy Copy', 'ID Proof', 'Discharge Summary'] |
-| T05 | Home claim with many missing docs | PASS | missing=['Claim Form', 'Policy Copy', 'Ownership Proof'] |
-| T06 | messy spelling/case/aliases still count as present (RC, licence, Police Report, photos...) | PASS | status=Complete, missing=[] |
-| T07 | null documents -> everything missing, no crash | PASS | missing_count=6 |
-| T08 | unknown policy type -> needs attention, not guessed | PASS | status=Needs Attention |
-| T09 | missing description, null amount, zero amount -> needs attention | PASS | 1086/1087/1088 flagged |
-| T10 | duplicate claim_id flagged on both rows | PASS | both CLM-1001 rows flagged |
-| T11 | 'yesterday' vs 140-day gap -> review flag (inconsistency between description and dates) | PASS | flags=2 |
-| T12 | explicit description date different from incident_date -> flag | PASS | date mismatch flagged |
-| T13 | redaction removes name, policy no., phone, vehicle number | PASS | My name is [NAME REMOVED] and my policy number is [POLICY NUMBER REMOVED]. Contact [NAME R |
-| T14 | EVERY description in the dataset is clean after redaction | PASS | no PII patterns left in any description |
-| T15 | AI payload never contains claim_id or amount | PASS | {"policy_type": "Home", "incident_date": "2026-03-09", "filed_date": "2026-04-03 |
-| T16 | empty file / wrong columns -> clear error | PASS | The uploaded file is empty. / This does not look like a claims file. M |
-| T17 | summary counts come from pandas and add up | PASS | {'total': 91, 'complete': 30, 'incomplete': 52, 'attention': 9, 'with_review_flags': 14} |
-| T18 | guardrail: AI that approves/rejects is blocked | PASS | The summary contained decision/approval language, which is not allowed. |
-| T19 | guardrail: inconsistencies must be questions, not accusations | PASS | statement and accusation both blocked |
-| T20 | guardrail: message must contain every missing doc and no extra doc | PASS | Request message does not mention: Policy Copy. |
-| T21 | guardrail: no message is allowed when nothing is missing | PASS | message forced to empty |
-| T22 | invalid AI output (not JSON / missing keys) -> handled | PASS | both rejected |
-| T23 | valid output passes through | PASS | accepted |
-| T24 | fallback template is polite, lists each missing doc, and has no decision language | PASS | ok |
-| T25 | dataset size requirement | PASS | 91 rows |
-
-## Part B - Live AI tests (needs your GROQ_API_KEY) - TO BE FILLED BY YOU
-These call the real model `openai/gpt-oss-20b`, so they could not be run when this project was packaged.
-Run each in the app (tick "Use sample file" -> pick the claim -> "Generate for this claim") and write Pass/Fail honestly.
-
-| Test # | Input (claim) | Expected result | Actual result (Pass/Fail) | Notes |
+| ID | Test | Input | Expected | Result |
 |---|---|---|---|---|
-| L1 | CLM-1029 (Motor, missing Policy Copy + Driving License) | 2-line summary; polite message asking ONLY for those 2 documents; source shows "AI" | _not run yet_ | |
-| L2 | CLM-1080 ("accident happened yesterday", filed 140 days later) | Date concern appears as a QUESTION; no accusation; no approve/reject words | _not run yet_ | |
-| L3 | CLM-1003 (description contains name + policy number) | Summary/message contain no name or policy number | _not run yet_ | |
-| L4 | CLM-1004 (all documents present) | No request message; "No missing documents" success note | _not run yet_ | |
+| T01 | Complete Motor claim (amount < FIR threshold) | Motor, INR 30,000, 5 base docs | Status Complete, nothing missing | **PASS** |
+| T02 | Motor claim missing Driving License | Motor, INR 30,000, base docs minus DL | Incomplete; missing == [Driving License] | **PASS** |
+| T03 | EDGE: claim filed before the incident date | incident 2026-05-10, filed 2026-05-04, all docs | Needs Attention, flag mentions filed-before-incident | **PASS** |
+| T04 | EDGE: claim with every document present (Health, INR 1.2 lakh) | Health, INR 120,000, all 6 docs | Complete, no flags, no missing | **PASS** |
+| T05 | Amount-conditional rule (FIR needed from INR 50,000) | Motor INR 30,000 vs INR 60,000, base docs only | FIR missing only for 60,000 | **PASS** |
+| T06 | Document aliases / casing / spacing | 'claim form; DL ; RC Book; repair estimate; PHOTOS' | Treated as complete | **PASS** |
+| T07 | Empty documents cell | Health INR 20,000, documents = '' | Incomplete; all 5 always-required docs missing | **PASS** |
+| T08 | Unknown policy type is not guessed | policy_type = 'Travel' | Needs Attention; no missing docs invented | **PASS** |
+| T09 | Zero / non-numeric amount flagged | amount = 0 and 'abc' | Both Needs Attention | **PASS** |
+| T10 | Duplicate claim_id and late filing flagged | two rows with the same id; filed 200 days late | Duplicate flagged on both rows; late-filing flag | **PASS** |
+| T11 | Future dates flagged | filed 2027-03-01 | Needs Attention, future-date flag | **PASS** |
+| T12 | CSV validation: wrong columns, empty file, header-only | 3 bad files | Clear ClaimsFileError each time | **PASS** |
+| T13 | Redaction removes names, policy no., phone, email, vehicle reg., Aadhaar | 3 sentences with fictional PII | None of the PII strings survive | **PASS** |
+| T14 | Redaction keeps ordinary descriptive text | 'The policy covers water damage ... 12 March 2026' | Unchanged | **PASS** |
+| T15 | Accusatory / non-question AI output is dropped | 4 candidate questions incl. 'You lied' and a statement | Only the 2 neutral questions kept | **PASS** |
+| T16 | Invalid (non-JSON) AI output is handled | model replies 'Sure! Here you go' | InvalidAIOutput with a clear message | **PASS** |
+| T17 | AI summary with decision wording is blocked | summary says 'claim should be approved' | InvalidAIOutput | **PASS** |
+| T18 | Request draft that adds a non-listed document falls back to template | AI asks for 'Driving License' and also 'RC Copy' (only DL missing) | Template used; contains exactly the rule-table document | **PASS** |
+| T19 | Request draft with decision wording falls back to template | AI body says 'your claim cannot be approved until ...' | Template used | **PASS** |
+| T20 | Good AI request draft is accepted unchanged | valid JSON listing exactly the missing docs | source == AI | **PASS** |
+| T21 | API errors become friendly messages (connection, auth, unexpected) | 3 simulated failures | LLMError, no traceback text | **PASS** |
+| T22 | Prompt payload sends only redacted text and no claim_id | summarise() with PII + inspect messages sent | No PII and no claim id in the payload | **PASS** |
+| T23 | Sample CSV meets the brief | data/claims.csv | >= 80 rows, exact columns, both edge cases present, loads cleanly | **PASS** |
+| T24 | Counts are computed by pandas and add up | evaluate sample CSV | complete + incomplete + needs attention == total | **PASS** |
+| T25 | No status value or UI text approves/rejects; no committed secrets | scan repo | No 'Approved/Rejected' statuses; no gsk_ keys in any file | **PASS** |
 
-## Part C - ONE prompt improvement and re-test - TO BE FILLED BY YOU
-1. Baseline = prompt v1 (`prompts/system_prompt.md`, `prompts/user_prompt.md`).
-2. Make the single change described in `prompts/prompt_changelog.md` (v2) and save.
-3. Re-run L2 (and L1-L4 if time allows).
-4. Replace this paragraph with 2 honest lines: what changed, and whether the questions became clearer. If it did not help, say so.
-
-_Result:_ not run yet.
+Edge cases required by the brief: **T03** (filed before incident date) and **T04** (every document present).
