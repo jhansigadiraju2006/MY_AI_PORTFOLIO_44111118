@@ -6,7 +6,7 @@ Claims staff upload a claims CSV and see which claims are **Complete**, **Incomp
 > **Human-in-the-loop rule:** the app **never approves or rejects a claim**. It only reports completeness and flags items for a person.
 > Missing documents come from a **rules table in code** (`checker.py`), never from AI judgement.
 
-**Live app:** `<paste your Streamlit Community Cloud link here>`
+**Live app:** https://myaiportfolio44111118-atrp5biubgpasqbkiazr8s.streamlit.app/
 
 ## 1. Problem and dataset source
 Claims teams lose time chasing incomplete submissions. This tool compares the documents submitted with the documents required for the policy type, lists what is missing, summarises the incident, flags description-vs-date questions for review, and drafts a polite request.
