@@ -3,7 +3,7 @@
 ## About Me
 - **Name:** Gadiraju Jhansi
 - **Course:** Generative AI, Placement Training at T.I.M.E.
-- **GitHub:** [MY_AI_PORTFOLIO_44111118](https://github.com/jhansigadiraju2006/MY_AI_PORTFOLIO_44111118)
+- **GitHub:** MY_AI_PORTFOLIO_44111118 - https://github.com/jhansigadiraju2006/MY_AI_PORTFOLIO_44111118
 - **Email:** jhansigadiraju2006@gmail.com
 
 ## About This Portfolio
