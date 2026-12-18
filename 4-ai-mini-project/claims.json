@@ -1,0 +1,7 @@
+[
+  {"claim_id": "CLM-001", "claimant_name": "Ravi Kumar", "policy_number": "POL-1001", "claim_type": "Health", "incident_date": "2026-11-02", "claim_amount": 45000, "description": "Hospitalisation for appendicitis surgery.", "documents": ["claim_form", "id_proof", "hospital_bill", "discharge_summary"]},
+  {"claim_id": "CLM-002", "claimant_name": "Priya Sharma", "policy_number": "POL-1002", "claim_type": "Motor", "incident_date": "2026-10-18", "claim_amount": 62000, "description": "Rear-end collision at traffic signal.", "documents": ["claim_form", "id_proof", "rc_book"]},
+  {"claim_id": "CLM-003", "claimant_name": "Arun Prakash", "policy_number": "", "claim_type": "Home", "incident_date": "2026-09-25", "claim_amount": 150000, "description": "Water damage due to pipe burst.", "documents": ["claim_form", "id_proof", "damage_photos", "repair_estimate"]},
+  {"claim_id": "CLM-004", "claimant_name": "Meena Iyer", "policy_number": "POL-1004", "claim_type": "Life", "incident_date": "2026-08-30", "claim_amount": 1000000, "description": "", "documents": ["claim_form", "id_proof", "death_certificate"]},
+  {"claim_id": "CLM-005", "claimant_name": "Suresh Babu", "policy_number": "POL-1005", "claim_type": "Motor", "incident_date": "2026-12-01", "claim_amount": 28000, "description": "Windshield broken by falling debris.", "documents": ["claim_form", "id_proof", "rc_book", "repair_estimate", "driving_license"]}
+]
